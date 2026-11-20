@@ -7,10 +7,18 @@ import logging
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
-from sglang.srt.arg_groups.overrides import declare_resolution
+from sglang.srt.arg_groups.overrides import declare_resolution, register_post_process
 from sglang.srt.environ import envs
+from sglang.srt.lora.lora_config import (
+    get_normalized_target_modules,
+    load_adapter_config,
+)
 from sglang.srt.lora.lora_registry import LoRARef
-from sglang.srt.lora.moe.families import CONFIG_QUANTIZATIONS
+from sglang.srt.lora.moe.families import (
+    CONFIG_QUANTIZATIONS,
+    default_vendor,
+    family_of_config,
+)
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
@@ -178,6 +186,33 @@ def check_lora_server_args(server_args: Any):
     check_lora_moe_runner_args(server_args)
 
 
+def _adapter_paths(lora_paths: Any) -> list[str]:
+    if isinstance(lora_paths, dict):
+        return list(lora_paths.values())
+    paths = []
+    for entry in lora_paths or ():
+        if isinstance(entry, str):
+            paths.append(entry.split("=", 1)[-1])
+        elif isinstance(entry, dict):
+            paths.append(entry.get("lora_path"))
+        elif isinstance(entry, LoRARef):
+            # Python callers (bench_one_batch resolves without check_server_args).
+            paths.append(entry.lora_path)
+    return [path for path in paths if path]
+
+
+def _targets_routed_experts(cfg: Any) -> bool:
+    if cfg.lora_target_modules:
+        names = get_normalized_target_modules(cfg.lora_target_modules)
+    else:
+        names = set()
+        for path in _adapter_paths(cfg.lora_paths):
+            names |= get_normalized_target_modules(
+                load_adapter_config(path)["target_modules"]
+            )
+    return "all" in names or {"gate_up_proj", "down_proj"} <= names
+
+
 def _fp8_may_skip_experts(model_config: Any) -> bool:
     """Defer to the loaded layer if an FP8 exclusion could cover experts."""
     config = model_config.hf_quant_config
@@ -220,6 +255,37 @@ def _has_routed_experts(model_config: Any) -> bool:
             if isinstance(value, int) and value > 0:
                 return True
     return False
+
+
+@register_post_process
+def resolve_lora_moe_runner_backend(view: Any) -> dict:
+    """Pick the family's default lora_* runner for expert-targeted v2 LoRA."""
+    if (
+        view.moe_runner_backend != "auto"
+        or view.lora_backend != "triton_v2"
+        or not (view.enable_lora or (view.enable_lora is None and view.lora_paths))
+    ):
+        return {}
+    model_config = model_config_of(view)
+    if not _has_routed_experts(model_config) or not _targets_routed_experts(view):
+        return {}
+    _check_fp8_expert_blocks(model_config, "--lora-backend triton_v2")
+    family = family_of_config(model_config)
+    if family is None:
+        logger.info(
+            "--moe-runner-backend stays auto: MoE LoRA has no base-GEMM provider "
+            "for quantization %r",
+            model_config.quantization,
+        )
+        return {}
+    backend = f"lora_{default_vendor(family)}"
+    logger.info(
+        "--moe-runner-backend auto -> %s: --lora-backend triton_v2 serves the %s "
+        "MoE experts through the LoRA runner",
+        backend,
+        family,
+    )
+    return {"moe_runner_backend": backend}
 
 
 def check_lora_moe_runner_args(server_args: Any):
