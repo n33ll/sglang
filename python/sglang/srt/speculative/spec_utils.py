@@ -1490,7 +1490,10 @@ def spec_prepare_for_decode(batch: ScheduleBatch) -> None:
     if batch.spec_algorithm.is_dflash_family():
         # Per branch, not above the dispatch: eagle_prepare_for_decode cumulates
         # its own, and frequency/presence penalties are counters.
-        if batch.sampling_info.penalizer_orchestrator.is_required:
+        if (
+            batch.sampling_info.penalizer_orchestrator.is_required
+            and not batch.spec_algorithm.tracks_speculative_penalty_history()
+        ):
             batch.cumulate_penalty_output_tokens()
         batch.spec_info.prepare_for_decode(batch)
     elif batch.spec_algorithm.is_uno():
