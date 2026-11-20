@@ -6,10 +6,11 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.environ import envs
 from sglang.srt.lora.lora_registry import LoRARef
+from sglang.srt.lora.moe.families import CONFIG_QUANTIZATIONS
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
@@ -177,6 +178,50 @@ def check_lora_server_args(server_args: Any):
     check_lora_moe_runner_args(server_args)
 
 
+def _fp8_may_skip_experts(model_config: Any) -> bool:
+    """Defer to the loaded layer if an FP8 exclusion could cover experts."""
+    config = model_config.hf_quant_config
+    entries = list(
+        config.get("ignored_layers", config.get("modules_to_not_convert")) or ()
+    )
+    entries += envs.SGLANG_FP8_IGNORED_LAYERS.get().split(",")
+    return any(
+        entry.strip()
+        and entry.strip(" .").rsplit(".", 1)[-1] not in ("lm_head", "embed_tokens")
+        for entry in entries
+    )
+
+
+def _check_fp8_expert_blocks(model_config: Any, option: str):
+    """Reject native per-tensor FP8 experts before loading weights."""
+    if (
+        model_config.quantization == "fp8"
+        and not model_config.is_fp4_experts
+        and not model_config.hf_quant_config.get("weight_block_size")
+        and _has_routed_experts(model_config)
+        and not _fp8_may_skip_experts(model_config)
+    ):
+        raise ValueError(
+            f"{option} does not serve per-tensor FP8 MoE experts. "
+            "Use an FP8 checkpoint with weight_block_size [128, 128] "
+            "or a compressed-tensors FP8 checkpoint."
+        )
+
+
+def _has_routed_experts(model_config: Any) -> bool:
+    for config in (model_config.hf_text_config, model_config.hf_config):
+        for field in (
+            "num_experts",
+            "num_local_experts",
+            "n_routed_experts",
+            "moe_num_experts",
+        ):
+            value = getattr(config, field, None)
+            if isinstance(value, int) and value > 0:
+                return True
+    return False
+
+
 def check_lora_moe_runner_args(server_args: Any):
     """Reject unsupported LoRA MoE configurations before layer attachment."""
     cfg = resolving_view(server_args)
@@ -203,16 +248,20 @@ def check_lora_moe_runner_args(server_args: Any):
             f"--moe-runner-backend {backend} requires --lora-backend triton_v2"
         )
     _check_v2_lora_modes(cfg, f"--moe-runner-backend {backend}")
-    # Layer attachment checks the specific weight layout within each scheme.
-    if cfg.quantization not in (None, "fp8", "modelopt_fp4"):
+    if cfg.quantization not in CONFIG_QUANTIZATIONS:
+        supported = ", ".join(q or "unquantized" for q in CONFIG_QUANTIZATIONS)
         raise ValueError(
-            f"--moe-runner-backend {backend} supports unquantized BF16, 128-block "
-            f"FP8 and ModelOpt NVFP4 MoE, got --quantization {cfg.quantization}"
+            f"--moe-runner-backend {backend} got --quantization {cfg.quantization}. "
+            f"Supported MoE quantizations are {supported}."
         )
-    if cfg.quantization == "modelopt_fp4" and backend != "lora_marlin":
+    _check_fp8_expert_blocks(model_config_of(cfg), f"--moe-runner-backend {backend}")
+    if cfg.quantization == "modelopt_fp4" and backend not in (
+        "lora_marlin",
+        "lora_cutedsl",
+    ):
         raise ValueError(
             f"--moe-runner-backend {backend} cannot run ModelOpt NVFP4 MoE; "
-            "use --moe-runner-backend lora_marlin"
+            "use --moe-runner-backend lora_marlin or lora_cutedsl"
         )
     if cfg.moe_a2a_backend != "none":
         raise ValueError(

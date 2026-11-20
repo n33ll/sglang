@@ -49,6 +49,69 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 _ACTIVATION_PARAMS = ("gemm1_alpha", "gemm1_beta", "gemm1_clamp_limit")
 
 
+class TestFp8MoEMarlinOwnership(CustomTestCase):
+    @staticmethod
+    def _methods():
+        from compressed_tensors.quantization import QuantizationArgs
+
+        from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_fp8_moe import (
+            CompressedTensorsW8A8Fp8MoE,
+        )
+        from sglang.srt.layers.quantization.w8a8_fp8 import W8A8FP8MoEMethod
+
+        return (
+            Fp8MoEMethod(
+                Fp8Config(
+                    is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128]
+                )
+            ),
+            W8A8FP8MoEMethod(None),
+            CompressedTensorsW8A8Fp8MoE(
+                QuantizationArgs(num_bits=8, type="float", strategy="channel"),
+                QuantizationArgs(
+                    num_bits=8, type="float", strategy="token", dynamic=True
+                ),
+            ),
+        )
+
+    def test_only_lora_marlin_owns_and_repacks_fp8_experts(self):
+        from sglang.srt.layers.quantization import marlin_utils_fp8
+
+        with get_flags().moe.override(runner_backend=MoeRunnerBackend.MARLIN):
+            for method in self._methods():
+                self.assertFalse(method.use_marlin, type(method).__name__)
+
+        with (
+            get_flags().moe.override(runner_backend=MoeRunnerBackend.LORA_MARLIN),
+            patch.object(
+                marlin_utils_fp8,
+                "gptq_marlin_repack",
+                lambda b_q_weight, perm, size_k, size_n, num_bits: b_q_weight.reshape(
+                    size_k // 16, size_n * 4
+                ),
+                create=True,
+            ),
+        ):
+            for method in self._methods():
+                with self.subTest(method=type(method).__name__):
+                    layer = torch.nn.Module()
+                    layer.moe_tp_size = 1
+                    layer.use_presharded_weights = False
+                    layer.hidden_size = 256
+                    layer.intermediate_size_per_partition = 128
+                    layer.moe_runner_config = MoeRunnerConfig()
+                    method.create_weights(layer, 2, 256, 128, torch.bfloat16)
+                    method.create_moe_runner(layer, layer.moe_runner_config)
+                    self.assertIsNone(method.runner)
+                    for param in layer.parameters():
+                        param.data.fill_(1)
+                    method.process_weights_after_loading(layer)
+                    self.assertEqual(layer.w13_weight.shape, (2, 16, 1024))
+                    self.assertEqual(layer.w2_weight.shape, (2, 8, 1024))
+                    self.assertEqual(layer.w13_weight.dtype, torch.int32)
+                    self.assertEqual(layer.w2_weight_scale.dtype, torch.bfloat16)
+
+
 class TestFp8MoERunnerOwnership(CustomTestCase):
     def setUp(self):
         moe = get_flags().moe
@@ -288,6 +351,40 @@ class TestMxfp4MoEMethodContract(CustomTestCase):
             expected_type=Mxfp4FlashinferTrtllmMoEMethod,
             prefix=prefix,
         )
+
+
+class TestMxfp4MarlinPlatformGate(CustomTestCase):
+    def test_sm100_is_admitted_under_lora_marlin_only(self):
+        from sglang.srt.layers.quantization import mxfp4_marlin_moe
+
+        method = Mxfp4MarlinMoEMethod(
+            SimpleNamespace(process_weights_after_loading=lambda layer: None),
+            prefix="model.layers.0.mlp.experts",
+        )
+        with (
+            patch.object(
+                mxfp4_marlin_moe,
+                "get_platform",
+                return_value=SimpleNamespace(
+                    is_sm90=False, is_sm100=True, is_sm120=False
+                ),
+            ),
+            # Stop after the platform gate, before CUDA repacking.
+            patch(
+                "sglang.srt.layers.quantization.marlin_utils."
+                "check_moe_marlin_supports_layer",
+                return_value=False,
+            ),
+        ):
+            for backend, error in (
+                (MoeRunnerBackend.MARLIN, "requires SM90 or SM120"),
+                (MoeRunnerBackend.LORA_MARLIN, "does not satisfy Marlin"),
+            ):
+                with (
+                    get_flags().moe.override(runner_backend=backend),
+                    self.assertRaisesRegex(RuntimeError, error),
+                ):
+                    method.process_weights_after_loading(SimpleNamespace())
 
 
 class TestFp8MoEAiterQuantInfo(CustomTestCase):
