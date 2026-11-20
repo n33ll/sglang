@@ -138,6 +138,17 @@ def moe_wna16_marlin_gemm(
         else:
             group_size = -1
 
+    if group_size == 32:
+        from sgl_kernel.scalar_type import scalar_types
+
+        if (
+            b_q_type == scalar_types.float8_e4m3fn
+            and b_scales.dtype != torch.float8_e8m0fnu
+        ):
+            raise ValueError(
+                "MXFP8 Marlin group-32 scales must have dtype float8_e8m0fnu"
+            )
+
     # Allocate a_tmp for act_order column permutation
     if has_act_order:
         a_tmp = torch.empty((size_m * top_k, size_k), dtype=a.dtype, device=device)

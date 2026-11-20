@@ -299,8 +299,9 @@ bool is_valid_config(
       q_type == W_TYPE && thread_m_blocks == THREAD_M_BLOCKS && thread_n_blocks == THREAD_N_BLOCKS &&                  \
       thread_k_blocks == THREAD_K_BLOCKS && m_block_size_8 == M_BLOCK_SIZE_8 && group_blocks == GROUP_BLOCKS &&        \
       num_threads == NUM_THREADS && is_zp_float == IS_ZP_FLOAT) {                                                      \
-    constexpr auto S_TYPE = W_TYPE == host::kFE2M1f                                                                    \
-                                ? (GROUP_BLOCKS == 1 ? host::kFE4M3fn : host::kFE8M0fnu)                               \
+    constexpr auto S_TYPE = W_TYPE == host::kFE2M1f ? (GROUP_BLOCKS == 1 ? host::kFE4M3fn : host::kFE8M0fnu)           \
+                            : W_TYPE == host::kFE4M3fn && GROUP_BLOCKS == 2                                            \
+                                ? host::kFE8M0fnu                                                                      \
                                 : (std::is_same<scalar_t, half>::value ? host::kFloat16 : host::kBFloat16);            \
     kernel = Marlin<                                                                                                   \
         scalar_t,                                                                                                      \
@@ -496,6 +497,8 @@ MarlinFuncPtr get_marlin_kernel(
     if (false) {
     }
     MXFP4_GET_IF(host::kFE2M1f)
+    // MXFP8 uses the same group-32 E8M0 scale layouts.
+    MXFP4_GET_IF(host::kFE4M3fn)
   }
 
   return kernel;
@@ -1100,6 +1103,12 @@ void moe_wna16_marlin_gemm(
     RuntimeCheck(
         group_size != 32 || std::is_same<scalar_t, nv_bfloat16>::value,
         "MXFP4 Marlin with E8M0 scales is only instantiated for bfloat16 activations.");
+  }
+
+  if (b_q_type == kFE4M3fn && group_size == 32) {
+    RuntimeCheck(
+        std::is_same<scalar_t, nv_bfloat16>::value,
+        "MXFP8 Marlin with E8M0 scales is only instantiated for bfloat16 activations.");
   }
 
   // Verify b_zeros
